@@ -1,0 +1,23 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>分栏文件夹</title><link rel="stylesheet" href="/app/PaneDeskLocal/ui-0.3.5.css">
+<script type="module" src="/app/PaneDeskLocal/ui-0.3.5.js"></script></head>
+<body><main><section class="workspace">
+<div class="toolbar"><div class="tools" aria-label="当前窗格操作">
+<button data-op="mkdir">新建文件夹</button><button data-op="rename">改名</button><button data-op="copy">复制到…</button>
+<button data-op="compress">压缩</button><button data-op="move">移动到…</button><button data-op="remove">移除…</button><button data-op="download">下载</button></div>
+<div class="view-options"><button id="grant" aria-label="添加授权目录" disabled>＋ 授权</button><button id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar">授权目录</button>
+<div class="layouts" role="group" aria-label="窗格布局"><button id="two" aria-pressed="true">双栏</button><button id="four" aria-pressed="false">四栏</button></div></div></div>
+<div class="content">
+<aside id="sidebar" hidden><div class="root-head"><h2>授权目录</h2><button id="sync-roots" title="刷新授权目录" aria-label="刷新授权目录">↻</button></div>
+<nav id="roots" aria-label="已授权的文件夹"></nav></aside><div id="panes"></div></div>
+<div id="copy-progress" hidden><span id="copy-file"></span><progress aria-label="当前文件复制进度"></progress><span id="copy-bytes"></span></div>
+<output id="notice" aria-live="polite"></output></section></main>
+<div id="context-menu" role="menu" aria-label="文件操作" hidden></div>
+<dialog><form><h2 id="title"></h2><p id="hint"></p><label id="valueLabel">名称<input required maxlength="255"></label>
+<label id="targetLabel">目标窗格<select></select></label><footer><button type="button" id="cancel">取消</button>
+<button id="confirm">确定</button></footer></form></dialog>
+<dialog id="collision"><form method="dialog"><h2>目标已有同名项目</h2><p id="collision-name"></p>
+<label class="apply-all"><input type="checkbox">应用到本批次后续重名项目</label>
+<footer><button value="stop">停止</button><button value="skip">跳过</button><button value="replace">替换文件</button><button value="keep" autofocus>保留两者</button></footer>
+</form></dialog>
+</body></html>

@@ -1,0 +1,5 @@
+{".url":{"PaneDeskLocal.Application":{
+  "title":"分栏文件夹","icon":"images/icon_{0}.png","type":"iframe",
+  "protocol":"","gatewayPrefix":"/app/PaneDeskLocal","gatewaySocket":"app.sock",
+  "url":"/app/PaneDeskLocal?v=0.3.5","allUsers":false
+}}}

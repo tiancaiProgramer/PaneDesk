@@ -1,0 +1,39 @@
+#!/bin/bash
+set -u
+app="$TRIM_APPDEST/server.py"
+pidfile="$TRIM_PKGVAR/server.pid"
+socket="$TRIM_APPDEST/app.sock"
+python=/var/apps/python312/target/bin/python3
+status() {
+    [[ -f "$pidfile" ]] && read -r pid < "$pidfile" && [[ "$pid" =~ ^[0-9]+$ ]] &&
+        [[ -r "/proc/$pid/cmdline" ]] && tr '\0' '\n' < "/proc/$pid/cmdline" | grep -Fxq -- "$app"
+}
+case "$1" in
+start)
+    if status && [[ -S "$socket" ]]; then exit 0; fi
+    [[ -x "$python" ]] || { echo "请安装飞牛 Python 3.12 运行环境" > "$TRIM_TEMP_LOGFILE"; exit 1; }
+    if status; then exit 1; fi
+    [[ ! -S "$socket" ]] || unlink "$socket" || exit 1
+    umask 007
+    "$python" -IB "$app" >> "$TRIM_PKGVAR/service.log" 2>&1 &
+    pid=$!
+    echo "$pid" > "$pidfile"
+    for ((i=0; i<50; i++)); do
+        kill -0 "$pid" 2>/dev/null || break
+        [[ -S "$socket" ]] && exit 0
+        sleep 0.1
+    done
+    if status; then kill -TERM "$pid"; fi
+    echo "文件管理服务启动失败，请查看 service.log" > "$TRIM_TEMP_LOGFILE"
+    exit 1 ;;
+stop)
+    if status; then
+        kill -TERM "$pid" || exit 1
+        for ((i=0; i<100; i++)); do status || break; sleep 0.1; done
+        if status; then exit 1; fi
+    fi
+    [[ ! -f "$pidfile" ]] || unlink "$pidfile"
+    [[ ! -S "$socket" ]] || unlink "$socket" ;;
+status) status && [[ -S "$socket" ]] && exit 0; exit 3 ;;
+*) exit 1 ;;
+esac
