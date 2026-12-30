@@ -35,7 +35,7 @@ struct WorkspaceView: View {
                     sidebar.frame(width: 190)
                     Divider()
                 }
-                panes.frame(maxWidth: .infinity, maxHeight: .infinity)
+                PaneGrid(model: model, quickLook: quickLook).frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .onDisappear {
@@ -135,29 +135,6 @@ struct WorkspaceView: View {
         } message: { failure in
             Text(failure.message)
         }
-    }
-
-    @ViewBuilder private var panes: some View {
-        switch model.workspace.layout {
-        case .single:
-            pane(0)
-        case .columns:
-            HSplitView { pane(0); pane(1) }
-        case .rows:
-            VSplitView { pane(0); pane(1) }
-        case .three:
-            HSplitView { pane(0); pane(1); pane(2) }
-        case .grid:
-            VSplitView {
-                HSplitView { pane(0); pane(1) }
-                HSplitView { pane(2); pane(3) }
-            }
-        }
-    }
-
-    private func pane(_ index: Int) -> some View {
-        FolderPane(model: model, quickLook: quickLook, index: index)
-            .frame(minWidth: 240, maxWidth: .infinity, minHeight: 210, maxHeight: .infinity)
     }
 
     private var sidebar: some View {

@@ -18,14 +18,15 @@ private enum FileCut {
         }
     }
 
-    static func write(_ urls: Set<URL>) {
-        let items = urls.map { url in
+    static func write(_ urls: Set<URL>, cut: Bool = true, to board: NSPasteboard = .general) {
+        guard !urls.isEmpty else { return }
+        let files = urls.sorted { $0.path < $1.path }
+        let items = files.map { url in
             let item = NSPasteboardItem()
             item.setString(url.absoluteString, forType: .fileURL)
-            item.setData(Data([1]), forType: marker)
+            if cut { item.setData(Data([1]), forType: marker) }
             return item
         }
-        let board = NSPasteboard.general
         board.clearContents()
         board.writeObjects(items)
     }
@@ -59,7 +60,31 @@ struct FolderPane: View {
     @FocusState private var editingFilter: Bool
 
     private var pane: PaneState { model.workspace.panes[index] }
-    private var sort: FileSort { pane.sort ?? FileSort() }
+    @State private var freeBytes: Int64?
+    @State private var refreshing = false
+    @State private var springSource: URL?
+    @State private var springDrag: Int?
+    private var viewKey: String { "PaneDesk.list.\(index)." + directory.path }
+    private var sort: FileSort {
+        if let data = UserDefaults.standard.data(forKey: viewKey + ".sort"),
+           let saved = try? JSONDecoder().decode(FileSort.self, from: data) { return saved }
+        return pane.sort ?? FileSort()
+    }
+    private func changeSort(_ value: FileSort) {
+        UserDefaults.standard.set(try? JSONEncoder().encode(value), forKey: viewKey + ".sort")
+        model.setSort(value, in: index)
+        entries.sort(using: value)
+    }
+    private var network: Bool {
+        model.networkVolumes.contains { directory.pathComponents.starts(with: $0.url.pathComponents) }
+    }
+    private var selectionSummary: String {
+        if selection.isEmpty { return "\(displayed.count) 项" }
+        let bytes = entries.lazy.filter { selection.contains($0.url) }.compactMap(\.bytes)
+        let total = bytes.reduce(Int64(0)) { $0 + Int64($1) }
+        let summary = "已选 \(selection.count) 项"
+        return bytes.isEmpty ? summary : summary + " · " + total.formatted(.byteCount(style: .file))
+    }
     private var tab: FolderTab { pane.tab }
     private var directory: URL { tab.directory }
     private var isActive: Bool { model.workspace.active == index }
@@ -97,8 +122,62 @@ struct FolderPane: View {
         .onReceive(model.newFolderRequested) { target in
             if target == index { beginNewFolder() }
         }
-        .onChange(of: sort) { _, value in entries.sort(using: value) }
+        .onChange(of: sort) { _, value in
+            if loaded?.directory == directory { entries.sort(using: value) }
+        }
         .task(id: key) { await load(key) }
+        .task(id: directory) {
+            let folder = directory
+            if network || (folder.path.hasPrefix("/Volumes/") && !model.disks.contains { $0.url.path != "/" && folder.pathComponents.starts(with: $0.url.pathComponents) }) {
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .seconds(12)) } catch { return }
+                    if !model.isWorking && !refreshing && NSApp.isActive { recoveryRevision += 1 }
+                }
+            } else {
+                let events = await Task.detached { FolderRefresh.events(in: folder) }.value
+                for await _ in events {
+                    do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+                    if !model.isWorking { recoveryRevision += 1 }
+                }
+            }
+        }
+        .onReceive(model.fileShortcut) { code in
+            guard isActive else { return }
+            switch code {
+            case 9: pasteFiles()
+            case 37: beginEditingPath()
+            case 120: if selection.count == 1, let file = selection.first { rename(file) }
+            case 98, 97:
+                let choices = (0..<model.workspace.layout.count).filter {
+                    $0 != index && model.workspace.panes[$0].tab.directory.path != directory.path
+                }
+                guard !selection.isEmpty else { return }
+                if choices.count > 1 {
+                    let picker = NSAlert()
+                    picker.messageText = code == 98 ? "复制到哪个窗格？" : "移动到哪个窗格？"
+                    for target in choices {
+                        picker.addButton(withTitle: "第 \(target + 1) 栏 · " + model.workspace.panes[target].tab.directory.path)
+                    }
+                    picker.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
+                    let offset = picker.runModal().rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+                    guard choices.indices.contains(offset) else { return }
+                    let destination = model.workspace.panes[choices[offset]].tab.directory
+                    model.perform(code == 98 ? .copy(destination) : .move(destination), on: Array(selection))
+                } else if let target = choices.first {
+                    let destination = model.workspace.panes[target].tab.directory
+                    model.perform(code == 98 ? .copy(destination) : .move(destination), on: Array(selection))
+                } else { model.operationError = "请先在其他栏打开目标目录。" }
+            case 101: beginNewFolder()
+            case 100:
+                if !selection.isEmpty {
+                    pendingTrash = Array(selection)
+                    deleteVolumeID = nil
+                    confirmTrash = true
+                }
+            case 2: model.perform(.copy(directory, duplicateInPlace: true), on: Array(selection))
+            default: break
+            }
+        }
         .task(id: WatchKey(tab: tab, server: watchedServer?.address, guest: watchedServer?.asGuest ?? false)) {
             recoveryMessage = nil
             guard let server = watchedServer, let oldRoot = server.mountDirectory else { return }
@@ -179,6 +258,7 @@ struct FolderPane: View {
             .disabled(directory.path == "/").help("上一级").accessibilityLabel("上一级")
             if showsPathEditor {
                 TextField("目录路径", text: $path)
+                    .multilineTextAlignment(.leading)
                     .font(.system(.callout, design: .monospaced))
                     .focused($editingPath)
                     .onAppear { editingPath = true }
@@ -203,6 +283,11 @@ struct FolderPane: View {
                 }
                 Button(action: beginEditingPath) { Image(systemName: "pencil") }
                     .accessibilityLabel("编辑路径").help("编辑完整路径")
+            }
+            if model.workspace.layout.count > 1 {
+                Button { model.toggleZoom(index) } label: {
+                    Image(systemName: model.zoomedPane == nil ? "arrow.up.left.and.arrow.down.right" : "arrow.down.right.and.arrow.up.left")
+                }.help(model.zoomedPane == nil ? "放大窗格" : "还原窗格")
             }
             Button(action: beginNewFolder) { Label("新建", systemImage: "folder.badge.plus") }
                 .fixedSize().accessibilityLabel("新建文件夹").help("新建文件夹（⇧⌘N）")
@@ -234,38 +319,46 @@ struct FolderPane: View {
 
     private var tabs: some View {
         HStack(spacing: 5) {
-            ScrollViewReader { proxy in
-                ScrollView(.horizontal) {
-                    HStack(spacing: 4) {
-                        ForEach(pane.tabs) { item in
-                            HStack(spacing: 4) {
-                                Button {
-                                    model.selectTab(item.id, in: index)
-                                } label: {
-                                    Text(item.directory.lastPathComponent.isEmpty ? "/" : item.directory.lastPathComponent)
-                                        .lineLimit(1)
-                                        .frame(maxWidth: 110, alignment: .leading)
-                                }
-                                .help(item.directory.path)
-                                if pane.tabs.count > 1 {
-                                    Button { model.closeTab(item.id, in: index) } label: {
-                                        Image(systemName: "xmark").font(.system(size: 8, weight: .semibold))
+            GeometryReader { bounds in
+                ScrollViewReader { proxy in
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 4) {
+                            ForEach(pane.tabs) { item in
+                                HStack(spacing: 4) {
+                                    Button {
+                                        model.selectTab(item.id, in: index)
+                                    } label: {
+                                        Text(item.directory.lastPathComponent.isEmpty ? "/" : item.directory.lastPathComponent)
+                                            .lineLimit(1)
+                                            .frame(maxWidth: 110, alignment: .leading)
                                     }
-                                    .accessibilityLabel("关闭标签")
+                                    .help(item.directory.path)
+                                    if pane.tabs.count > 1 {
+                                        Button { model.closeTab(item.id, in: index) } label: {
+                                            Image(systemName: "xmark").font(.system(size: 8, weight: .semibold))
+                                        }
+                                        .accessibilityLabel("关闭标签")
+                                    }
                                 }
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 4)
+                                .background(item.id == pane.selected
+                                            ? (isActive ? Color.accentColor.opacity(0.13) : Color.primary.opacity(0.07))
+                                            : .clear,
+                                            in: RoundedRectangle(cornerRadius: 5))
+                                .id(item.id)
                             }
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 4)
-                            .background(item.id == pane.selected
-                                        ? (isActive ? Color.accentColor.opacity(0.13) : Color.primary.opacity(0.07))
-                                        : .clear,
-                                        in: RoundedRectangle(cornerRadius: 5))
-                            .id(item.id)
+                            Color.clear
+                                .frame(minWidth: 12, maxWidth: .infinity)
+                                .frame(height: 33)
+                                .contentShape(Rectangle())
+                                .onTapGesture(count: 2) { model.toggleZoom(index) }
                         }
+                        .frame(minWidth: bounds.size.width, alignment: .leading)
                     }
+                    .scrollIndicators(.hidden)
+                    .onChange(of: pane.selected, initial: true) { _, id in proxy.scrollTo(id) }
                 }
-                .scrollIndicators(.hidden)
-                .onChange(of: pane.selected, initial: true) { _, id in proxy.scrollTo(id) }
             }
             Button { model.addTab(in: index) } label: { Image(systemName: "plus") }
                 .help("新建标签").accessibilityLabel("新建标签")
@@ -277,7 +370,7 @@ struct FolderPane: View {
 
     private var listing: some View {
         Table(of: FileEntry.self, selection: $selection, sortOrder: Binding(
-            get: { [sort] }, set: { if let value = $0.first { model.setSort(value, in: index) } }
+            get: { [sort] }, set: { if let value = $0.first { changeSort(value) } }
         )) {
             TableColumn("名称", sortUsing: FileSort(field: .name)) { entry in
                 let icon = NSWorkspace.shared.icon(for: entry.isFolder ? .folder : entry.type ?? .item)
@@ -328,6 +421,20 @@ struct FolderPane: View {
             }
         }
         .alternatingRowBackgrounds()
+        .background(ListState(key: viewKey, ready: loaded?.directory == directory, up: {
+            if (model.zoomedPane == nil || model.zoomedPane == index) && directory.path != "/" { model.navigate(to: directory.deletingLastPathComponent(), in: index) }
+        }, hover: { row in
+            guard !model.isWorking, model.zoomedPane == nil || model.zoomedPane == index,
+                  displayed.indices.contains(row), displayed[row].isFolder else { return }
+            let folder = displayed[row].url
+            guard !selection.contains(folder) else { return }
+            let drag = NSPasteboard(name: .drag).changeCount
+            if springDrag != drag {
+                springSource = directory
+                springDrag = drag
+            }
+            model.navigate(to: folder, in: index)
+        }))
         .background(Color(nsColor: .textBackgroundColor))
         .contextMenu(forSelectionType: URL.self) { selected in
             fileMenu(selected)
@@ -339,6 +446,9 @@ struct FolderPane: View {
         })
         .onCutCommand(perform: selection.isEmpty || model.isWorking ? nil : { FileCut.providers(selection) })
         .onPasteCommand(of: [.fileURL]) { _ in pasteFiles() }
+        .onReceive(model.copyRequested) { target in
+            if target == index { FileCut.write(selection, cut: false) }
+        }
         .onReceive(model.movePasteRequested) { target in
             if target == index { pasteFiles(forceMove: true) }
         }
@@ -377,13 +487,33 @@ struct FolderPane: View {
                     .allowsHitTesting(false)
             }
         }
-        .onDrop(of: [.fileURL], isTargeted: $dropTargeted, perform: receiveDroppedFiles)
+        .onDrop(of: ExternalFiles.dropTypes.map(\.rawValue), isTargeted: $dropTargeted, perform: receiveDroppedFiles)
+        .overlay {
+            PromiseDropTarget(accept: { sender in
+                guard !model.isWorking, loaded?.directory == directory, loadError == nil,
+                      model.zoomedPane == nil || model.zoomedPane == index else { return false }
+                return ExternalFiles.receiveDrag(sender, into: directory, model: model)
+            }, targeted: $dropTargeted, enabled: model.zoomedPane == nil || model.zoomedPane == index)
+        }
     }
 
     @discardableResult
     private func receiveDroppedFiles(_ providers: [NSItemProvider]) -> Bool {
         guard !providers.isEmpty, !model.isWorking, loaded?.directory == directory, loadError == nil else { return false }
         let destination = directory
+        let dragBoard = NSPasteboard(name: .drag)
+        if ExternalFiles.receivePromises(dragBoard, into: destination, model: model) { return true }
+        let origin = springDrag == NSPasteboard(name: .drag).changeCount ? springSource : nil
+        let option = NSEvent.modifierFlags.contains(.option)
+        springSource = nil
+        springDrag = nil
+        let direct = ExternalFiles.urls(dragBoard)
+        if !direct.isEmpty {
+            let files = direct.filter { $0.deletingLastPathComponent().standardizedFileURL.path != destination.standardizedFileURL.path }
+            let move = !option && origin != nil && files.allSatisfy { $0.deletingLastPathComponent().path == origin?.path }
+            model.perform(move ? .move(destination) : .copy(destination), on: files)
+            return true
+        }
         let readers = providers.map { provider in
             AsyncStream<URL?> { result in
                 provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
@@ -402,20 +532,33 @@ struct FolderPane: View {
                     }
                 }
             }
-            if model.isWorking {
+            if sources.isEmpty {
+                model.operationError = "未收到可导入的文件，请确认来源应用支持文件拖放。"
+            } else if model.isWorking {
                 model.operationError = "当前窗口正在处理文件，请稍后再复制。"
             } else {
-                model.perform(.copy(destination), on: Array(sources))
+                let move = !option && origin != nil && sources.allSatisfy { $0.deletingLastPathComponent().path == origin?.path }
+                model.perform(move ? .move(destination) : .copy(destination), on: Array(sources))
             }
         }
         return true
     }
 
-    private func pasteFiles(forceMove: Bool = false) {
-        guard !model.isWorking, loaded?.directory == directory, loadError == nil else { return }
+    private func pasteFiles(forceMove: Bool = false, into folder: URL? = nil) {
+        guard !model.isWorking else { model.operationError = "正在处理文件，请稍后粘贴。"; return }
+        guard loaded?.directory == directory, loadError == nil else { model.operationError = "请等待当前目录加载完成后再粘贴。"; return }
+        let directory = folder ?? self.directory
         let board = NSPasteboard.general
-        let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
-        guard !urls.isEmpty else { return }
+        let urls = ExternalFiles.urls(board)
+        guard !urls.isEmpty else {
+            if ExternalFiles.receivePromises(board, into: directory, model: model) { return }
+            do {
+                if try !ExternalFiles.saveContent(board, into: directory, model: model) {
+                    model.operationError = "剪贴板中没有可粘贴的文件、图片或文字。"
+                }
+            } catch { model.operationError = error.localizedDescription }
+            return
+        }
         let cut = board.types?.contains(FileCut.marker) == true
         if cut || forceMove {
             let destination = directory.resolvingSymlinksInPath().standardizedFileURL.path
@@ -437,10 +580,15 @@ struct FolderPane: View {
             if let recoveryMessage {
                 Text(recoveryMessage).font(.caption).lineLimit(1).help(recoveryMessage)
             } else {
-                Text(selection.isEmpty ? "\(displayed.count) 项" : "已选 \(selection.count) 项")
+                Text(selectionSummary)
                     .font(.caption).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 0)
+            if refreshing && loaded?.directory == directory { ProgressView().controlSize(.mini) }
+            if let freeBytes {
+                Text("可用 " + freeBytes.formatted(.byteCount(style: .file)))
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
             TextField("筛选名称", text: $filter)
                 .font(.caption)
                 .frame(maxWidth: 135)
@@ -454,13 +602,13 @@ struct FolderPane: View {
     private var sortMenu: some View {
         Menu("排序方式") {
             Picker("排序依据", selection: Binding(get: { sort.field }, set: {
-                model.setSort(FileSort(field: $0, order: sort.order), in: index)
+                changeSort(FileSort(field: $0, order: sort.order))
             })) {
                 ForEach(FileSort.Field.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }
             Divider()
             Picker("顺序", selection: Binding(get: { sort.order }, set: {
-                model.setSort(FileSort(field: sort.field, order: $0), in: index)
+                changeSort(FileSort(field: sort.field, order: $0))
             })) {
                 Text("升序").tag(SortOrder.forward)
                 Text("降序").tag(SortOrder.reverse)
@@ -470,7 +618,7 @@ struct FolderPane: View {
 
     private var pasteItem: some View {
         Button("粘贴项目") { pasteFiles() }
-            .disabled(model.isWorking || !NSPasteboard.general.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]))
+            .disabled(model.isWorking || !ExternalFiles.canPaste(.general))
     }
 
     @ViewBuilder private func fileMenu(_ selected: Set<URL>) -> some View {
@@ -485,6 +633,8 @@ struct FolderPane: View {
             if let entry {
                 Button("打开") { open(entry.url) }
                 if entry.isFolder {
+                    Button("粘贴到此文件夹") { pasteFiles(into: entry.url) }
+                        .disabled(model.isWorking || !ExternalFiles.canPaste(.general))
                     Button("在新标签页中打开") { model.addTab(in: index, directory: entry.url) }
                 } else {
                     Menu("打开方式") {
@@ -524,10 +674,7 @@ struct FolderPane: View {
             Button("制作副本") { model.perform(.copy(directory, duplicateInPlace: true), on: Array(selected)) }
                 .disabled(model.isWorking)
             Divider()
-            Button("拷贝") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.writeObjects(selected.map { $0 as NSURL })
-            }
+            Button("拷贝") { FileCut.write(selected, cut: false) }
             Button("剪切") { FileCut.write(selected) }.disabled(model.isWorking)
             pasteItem
             Divider()
@@ -633,21 +780,47 @@ struct FolderPane: View {
 
     private func load(_ key: ListingKey) async {
         let requestedSort = sort
-        let result = await Task.detached(priority: .userInitiated) {
+        let remote = network || key.directory.path.hasPrefix("/Volumes/")
+        let volume = model.networkVolumes.first { key.directory.pathComponents.starts(with: $0.url.pathComponents) }
+        let mount = volume?.mountID?.base64EncodedString() ?? "disk"
+        let cacheKey = ("\(mount):\(key.showsHidden):" + key.directory.path) as NSString
+        refreshing = true
+        if loaded?.directory != key.directory {
+            freeBytes = nil
+            if remote, let cached = FolderRefresh.cache.object(forKey: cacheKey) {
+                entries = cached.entries.sorted(using: requestedSort)
+                loadError = nil
+                loaded = key
+            }
+        }
+        let worker = Task.detached(priority: .userInitiated) {
             Result { try DirectoryBrowser.list(key.directory, showsHidden: key.showsHidden, sort: requestedSort) }
-        }.value
+        }
+        let result = await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
         guard !Task.isCancelled else { return }
+        refreshing = false
         switch result {
         case .success(let entries):
+            if remote {
+                FolderRefresh.cache.setObject(.init(entries), forKey: cacheKey, cost: entries.count)
+            }
             self.entries = sort == requestedSort ? entries : entries.sorted(using: sort)
             loadError = nil
             selection.formIntersection(entries.map(\.url))
         case .failure(let error):
+            FolderRefresh.cache.removeObject(forKey: cacheKey)
+            freeBytes = nil
             entries = []
             loadError = error.localizedDescription
             selection = []
         }
         loaded = key
+        if loadError == nil {
+            let space = await Task.detached(priority: .utility) {
+                try? key.directory.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity
+            }.value
+            if !Task.isCancelled { freeBytes = space.map(Int64.init) }
+        }
     }
 
     private struct ListingKey: Hashable, Sendable {
@@ -693,10 +866,10 @@ private struct DirectoryBreadcrumb: View {
                             .onTapGesture(count: 2, perform: editPath)
                             .help("双击编辑完整路径")
                     }
-                    .frame(minWidth: bounds.size.width, minHeight: bounds.size.height)
+                    .frame(minWidth: bounds.size.width, minHeight: bounds.size.height, alignment: .leading)
                 }
                 .scrollIndicators(.hidden)
-                .onChange(of: directory, initial: true) { _, url in proxy.scrollTo(url, anchor: .trailing) }
+                .onChange(of: directory, initial: true) { _, url in proxy.scrollTo(url) }
             }
         }
         .frame(height: 24)

@@ -22,7 +22,7 @@ struct PaneDeskApp: App {
             Self.assignedPrimaryWindow = true
             return Self.primaryWindowID
         }
-        .defaultSize(width: 1180, height: 720)
+        .defaultSize(width: BrowserFrame.initialSize.width, height: BrowserFrame.initialSize.height)
         .commands { BrowserCommands() }
 
     }
@@ -75,10 +75,18 @@ private struct BrowserWindow: View {
 
 @MainActor
 private struct BrowserCommands: Commands {
+    @ObservedObject private var updater = UpdateController.shared
+    @AppStorage("PaneDesk.checkUpdates") private var automaticUpdates = true
     @FocusedObject private var model: WorkspaceController?
     @AppStorage(AutomaticReconnect.preference) private var autoReconnect = true
 
     var body: some Commands {
+        CommandGroup(after: .appInfo) {
+            Button(updater.checking ? "正在检查或下载更新…" : "检查更新…") {
+                Task { await updater.check(manual: true) }
+            }.disabled(updater.checking)
+            Toggle("自动检查 GitHub 更新", isOn: $automaticUpdates)
+        }
         CommandGroup(after: .newItem) {
             Button("新建文件夹…") {
                 if let model { model.newFolderRequested.send(model.workspace.active) }
@@ -148,13 +156,77 @@ private struct BrowserCommands: Commands {
 }
 
 @MainActor
+private enum BrowserFrame {
+    private static let key = "PaneDesk.lastBrowserFrame"
+
+    static var saved: NSRect? {
+        guard let value = UserDefaults.standard.string(forKey: key) else { return nil }
+        let rect = NSRectFromString(value)
+        return rect.width >= 950 && rect.height >= 520 ? rect : nil
+    }
+
+    static var initialSize: CGSize { saved?.size ?? CGSize(width: 1180, height: 720) }
+
+    static func save(_ window: NSWindow) {
+        guard !window.styleMask.contains(.fullScreen), !window.isMiniaturized,
+              window.frame.width >= 950, window.frame.height >= 520 else { return }
+        UserDefaults.standard.set(NSStringFromRect(window.frame), forKey: key)
+    }
+
+    static func restore(_ window: NSWindow) {
+        guard var rect = saved, !window.styleMask.contains(.fullScreen), !window.inLiveResize,
+              let screen = NSScreen.screens.first(where: { $0.visibleFrame.contains(NSPoint(x: rect.midX, y: rect.midY)) })
+                ?? window.screen ?? NSScreen.main else { return }
+        let bounds = screen.visibleFrame
+        rect.size.width = min(rect.width, bounds.width)
+        rect.size.height = min(rect.height, bounds.height)
+        rect.origin.x = min(max(rect.minX, bounds.minX), bounds.maxX - rect.width)
+        rect.origin.y = min(max(rect.minY, bounds.minY), bounds.maxY - rect.height)
+        if window.frame != rect { window.setFrame(rect, display: true) }
+    }
+}
+
+@MainActor
 private final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     weak var window: NSWindow?
     private let workspaces = NSMapTable<NSWindow, WorkspaceController>.weakToWeakObjects()
     private var keyboardMonitor: Any?
+    private let browsers = NSHashTable<NSWindow>.weakObjects()
+
+    @objc private func saveBrowserFrame(_ notification: Notification) {
+        guard let browser = notification.object as? NSWindow, browsers.contains(browser) else { return }
+        BrowserFrame.save(browser)
+    }
+
+    @objc private func restoreBrowserFrame(_ notification: Notification) {
+        guard let browser = notification.object as? NSWindow else { return }
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: browser)
+        restoreAfterLayout(browser)
+    }
+
+    private func restoreAfterLayout(_ browser: NSWindow) {
+        // WindowGroup applies its scene size during presentation.
+        DispatchQueue.main.async { [weak browser] in
+            guard let browser, browser.isVisible else { return }
+            BrowserFrame.restore(browser)
+        }
+    }
+
     func register(_ model: WorkspaceController, in window: NSWindow) {
         guard workspaces.object(forKey: window) !== model else { return }
+        let anotherOpen = NSApp.windows.contains {
+            $0 !== window && ($0.isVisible || $0.isMiniaturized) && workspaces.object(forKey: $0) != nil
+        }
+        browsers.add(window)
         workspaces.setObject(model, forKey: window)
+        if !anotherOpen {
+            if window.isKeyWindow {
+                restoreAfterLayout(window)
+            } else {
+                NotificationCenter.default.addObserver(self, selector: #selector(restoreBrowserFrame),
+                                                       name: NSWindow.didBecomeKeyNotification, object: window)
+            }
+        }
         model.chooseConflict = { [weak window] conflict in
             guard let window, window.isVisible else { return .stop }
             let alert = NSAlert()
@@ -182,17 +254,62 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObje
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        UserDefaults.standard.register(defaults: ["PaneDesk.checkUpdates": true])
+        UpdateController.shared.busy = { [weak self] in
+            self?.workspaces.objectEnumerator()?.allObjects.contains { ($0 as? WorkspaceController)?.isWorking == true } == true
+        }
+        Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(5))
+                await UpdateController.shared.check(manual: false)
+                try? await Task.sleep(for: .seconds(3600))
+            }
+        }
+        for name in [NSWindow.willCloseNotification, NSWindow.didEndLiveResizeNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(saveBrowserFrame), name: name, object: nil)
+        }
         keyboardMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             let handled = MainActor.assumeIsolated {
                 let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
                 guard let window = event.window, window.isKeyWindow, window.attachedSheet == nil,
                       let model = self?.workspaces.object(forKey: window) else { return false }
+                if model.searchScope == nil && !model.showsServerConnection {
+                    let key = event.charactersIgnoringModifiers?.lowercased()
+                    if modifiers == .command, let key, let number = Int(key), (1...4).contains(number) {
+                        model.focusPane(number - 1)
+                        return true
+                    }
+                    if modifiers == [.command, .shift], key == "t" {
+                        if !event.isARepeat { model.reopenTab() }
+                        return true
+                    }
+                    if modifiers == .command, key == "v",
+                       !(window.firstResponder is NSText), !(window.firstResponder is NSTextField),
+                       ExternalFiles.canPaste(.general) {
+                        if !event.isARepeat { model.fileShortcut.send(9) }
+                        return true
+                    }
+                    if modifiers == .command, key == "l" {
+                        model.fileShortcut.send(37)
+                        return true
+                    }
+                    if window.firstResponder is NSTableView,
+                       (modifiers.isEmpty && [120, 98, 97, 101, 100].contains(event.keyCode)) || (modifiers == .command && key == "d") {
+                        if !event.isARepeat && !model.isWorking { model.fileShortcut.send(modifiers == .command ? 2 : event.keyCode) }
+                        return true
+                    }
+                }
                 if modifiers == [.command, .shift], event.charactersIgnoringModifiers?.lowercased() == "n" {
                     if !event.isARepeat, !model.isWorking { model.newFolderRequested.send(model.workspace.active) }
                     return true
                 }
                 if modifiers == .command, event.charactersIgnoringModifiers?.lowercased() == "f" {
                     if !event.isARepeat { model.openSearch() }
+                    return true
+                }
+                if modifiers == .command, event.charactersIgnoringModifiers?.lowercased() == "c",
+                   window.firstResponder is NSTableView, model.searchScope == nil {
+                    if !event.isARepeat { model.copyRequested.send(model.workspace.active) }
                     return true
                 }
                 if modifiers == [.command, .option], event.charactersIgnoringModifiers?.lowercased() == "v",
@@ -211,14 +328,18 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObje
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let browser = NSApp.mainWindow, browsers.contains(browser) {
+            BrowserFrame.save(browser)
+        }
         if let keyboardMonitor { NSEvent.removeMonitor(keyboardMonitor) }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        guard !flag, let window else { return true }
+        guard !flag, let window, !window.isMiniaturized else { return true }
         window.makeKeyAndOrderFront(nil)
+        restoreAfterLayout(window)
         return false
     }
 }

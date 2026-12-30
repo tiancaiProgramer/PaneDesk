@@ -28,6 +28,28 @@ final class WorkspaceController: ObservableObject {
     var chooseConflict: ((DirectoryBrowser.Conflict) async -> DirectoryBrowser.ConflictChoice)?
     let newFolderRequested = PassthroughSubject<Int, Never>()
     let movePasteRequested = PassthroughSubject<Int, Never>()
+    let copyRequested = PassthroughSubject<Int, Never>()
+    @Published var zoomedPane: Int?
+    private var closedTabs: [URL] = []
+    let fileShortcut = PassthroughSubject<UInt16, Never>()
+
+    func focusPane(_ index: Int) {
+        guard index < workspace.layout.count else { return }
+        if zoomedPane != nil { zoomedPane = index }
+        selectPane(index)
+        listFocusRequested.send(index)
+    }
+
+    func toggleZoom(_ index: Int) {
+        guard workspace.layout.count > 1 else { return }
+        selectPane(index)
+        zoomedPane = zoomedPane == nil ? index : nil
+    }
+
+    func reopenTab() {
+        if let directory = closedTabs.popLast() { addTab(in: workspace.active, directory: directory) }
+    }
+
     let listFocusRequested = PassthroughSubject<Int, Never>()
 
     private let store: WorkspaceStore
@@ -73,8 +95,7 @@ final class WorkspaceController: ObservableObject {
         let count = workspace.layout.count
         guard count > 1 else { return }
         let target = (workspace.active + (backwards ? count - 1 : 1)) % count
-        selectPane(target)
-        listFocusRequested.send(target)
+        focusPane(target)
     }
 
     func setSort(_ sort: FileSort, in pane: Int) {
@@ -83,6 +104,7 @@ final class WorkspaceController: ObservableObject {
     }
 
     func setLayout(_ layout: PaneLayout) {
+        zoomedPane = nil
         update {
             $0.current.layout = layout
             $0.current.active = min($0.current.active, layout.count - 1)
@@ -141,6 +163,8 @@ final class WorkspaceController: ObservableObject {
     func closeTab(_ id: UUID, in pane: Int) {
         let state = workspace.panes[pane]
         guard state.tabs.count > 1, let index = state.tabs.firstIndex(where: { $0.id == id }) else { return }
+        closedTabs.append(state.tabs[index].directory)
+        if closedTabs.count > 20 { closedTabs.removeFirst() }
         history.removeValue(forKey: id)
         update {
             $0.current.panes[pane].tabs.remove(at: index)
@@ -310,6 +334,7 @@ final class WorkspaceController: ObservableObject {
     }
 
     func restoreWorkspace(_ saved: SavedWorkspace) {
+        zoomedPane = nil
         history.removeAll()
         update { $0.current = saved.workspace }
     }

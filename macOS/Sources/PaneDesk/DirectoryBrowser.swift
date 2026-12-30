@@ -182,7 +182,8 @@ enum DirectoryBrowser {
         let children = try FileManager.default.contentsOfDirectory(
             at: url, includingPropertiesForKeys: Array(keys), options: showsHidden ? [] : [.skipsHiddenFiles]
         )
-        return children.map { child in
+        return try children.map { child in
+            try Task.checkCancellation()
             let values = try? child.resourceValues(forKeys: keys)
             let target = values?.isSymbolicLink == true
                 ? try? child.resolvingSymlinksInPath().resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
